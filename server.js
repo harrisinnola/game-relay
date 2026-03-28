@@ -4,7 +4,94 @@ const { WebSocketServer } = require('ws');
 const PORT = process.env.PORT || 3001;
 const rooms = new Map(); // roomId -> Set<ws>
 
-const server = http.createServer((req, res) => {
+// Billy's Game Builder state (in-memory, resets on restart)
+const billyState = {
+  status: 'idle',       // 'idle' | 'building' | 'ready'
+  lastPrompt: '',
+  lastUpdated: '',
+  prompts: []           // { id, prompt, processed: bool }
+};
+
+function corsHeaders() {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+  };
+}
+
+function jsonResponse(res, statusCode, data) {
+  const headers = { ...corsHeaders(), 'Content-Type': 'application/json' };
+  res.writeHead(statusCode, headers);
+  res.end(JSON.stringify(data));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try { resolve(JSON.parse(body)); }
+      catch { resolve({}); }
+    });
+    req.on('error', reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  // Handle CORS preflight for all /api/billy/* routes
+  if (req.method === 'OPTIONS' && req.url.startsWith('/api/billy/')) {
+    res.writeHead(204, corsHeaders());
+    res.end();
+    return;
+  }
+
+  // POST /api/billy/submit
+  if (req.method === 'POST' && req.url === '/api/billy/submit') {
+    const data = await readBody(req);
+    if (!data.prompt) {
+      return jsonResponse(res, 400, { error: 'prompt is required' });
+    }
+    const id = Date.now();
+    billyState.prompts.push({ id, prompt: data.prompt, processed: false });
+    billyState.lastPrompt = data.prompt;
+    billyState.lastUpdated = new Date().toISOString();
+    console.log(`[BILLY] New prompt submitted: ${data.prompt.substring(0, 80)}...`);
+    return jsonResponse(res, 200, { ok: true, id });
+  }
+
+  // GET /api/billy/status
+  if (req.method === 'GET' && req.url === '/api/billy/status') {
+    return jsonResponse(res, 200, {
+      status: billyState.status,
+      lastPrompt: billyState.lastPrompt,
+      lastUpdated: billyState.lastUpdated
+    });
+  }
+
+  // GET /api/billy/prompts
+  if (req.method === 'GET' && req.url === '/api/billy/prompts') {
+    const pending = billyState.prompts.filter(p => !p.processed);
+    return jsonResponse(res, 200, pending);
+  }
+
+  // POST /api/billy/ack
+  if (req.method === 'POST' && req.url === '/api/billy/ack') {
+    billyState.prompts.forEach(p => { p.processed = true; });
+    billyState.status = 'building';
+    billyState.lastUpdated = new Date().toISOString();
+    console.log('[BILLY] Prompts acknowledged, status -> building');
+    return jsonResponse(res, 200, { ok: true });
+  }
+
+  // POST /api/billy/done
+  if (req.method === 'POST' && req.url === '/api/billy/done') {
+    billyState.status = 'ready';
+    billyState.lastUpdated = new Date().toISOString();
+    console.log('[BILLY] Build done, status -> ready');
+    return jsonResponse(res, 200, { ok: true });
+  }
+
   if (req.url === '/health') {
     res.writeHead(200, { 'Access-Control-Allow-Origin': '*' });
     res.end('ok');
